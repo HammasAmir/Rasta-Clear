@@ -1,157 +1,241 @@
-# Rasta Clear
+# RastaClear
 
-*Repository: Weatherly*
+### Fog forecasting and send-or-hold decision support for Punjab's motorways
 
-**Rasta Clear tells truck dispatchers, by 3pm each day, how likely dense fog is to close each Punjab motorway section tonight and tomorrow night**, so they can decide whether to send their trucks, or hold or reroute them.
+RastaClear is an end-to-end machine-learning and MLOps application that helps logistics dispatchers make nightly truck-dispatch decisions during Punjab's winter fog season. Each afternoon, it estimates the probability of dense fog for motorway sections for tonight and tomorrow night, then provides a **send or hold** recommendation based on the estimated cost of a motorway closure versus delaying a truck overnight.
 
-It learns from hourly visibility reports at five airports (Lahore, Islamabad, Faisalabad, Multan, Sialkot), weather forecasts and smog data. Every morning, the airports' overnight reports show whether last night's forecast was right. That powers the project's MLOps loop: monitoring, drift detection, retraining, promotion and rollback.
+The project combines public weather and air-quality data, validated data pipelines, calibrated machine-learning models, an automated model feedback loop, a FastAPI service, a dispatcher dashboard, and production deployment on AWS.
 
-📄 **Full plan:** [docs/implementation_plan.md](docs/implementation_plan.md): architecture, roles, 10-day schedule, evaluation.
-
----
-
-## Where we are
-
-**Built and running**
-
-| Area | What's done |
-|---|---|
-| Data pipeline (Module 1) | Hourly airport reports and daily forecasts downloaded on a schedule (Prefect), every row checked (Pandera) |
-| Features (Module 2) | One row per airport-night, inputs known by 3pm, leakage tests |
-| Data versioning | DVC with Amazon S3; frozen `data-v1` |
-| Models (Module 3) | 5 experiments per horizon, tuned and calibrated, tracked and registered in MLflow |
-| Evaluation | PKR replay of the test winter and 5 acceptance criteria (the promotion gate) |
-| Advice and API (Modules 4–5) | Send or hold/reroute per motorway section, in PKR, with reasons; FastAPI service |
-| Feedback loop | Daily forecast log, morning scoring, monitoring, scheduled retraining behind a gate, promotion, rollback, replay of last winter |
-| CI and security | 5 checks on every pull request: lint, tests (locked versions), security scans, CodeQL, model gate |
-| Monitoring | Prometheus + Grafana dashboard (service, data, model, PKR) and 10 alerts |
-
-**Still to do**
-
-| Item | Status |
-|---|---|
-| Module 6: dispatcher dashboard | In progress |
-| Docker images for the API and dashboard | In progress (Hammas) |
-| AWS deployment: one EC2 server running the API, dashboard, Prefect, MLflow, Prometheus and Grafana | Next |
-| Continuous deployment: build, scan (Trivy) and deploy on every merge to `main`, with a health check and automatic rollback | Next, with deployment |
-| Shared MLflow server, on the deployment server | Next, with deployment |
-| Branch protection on `main`: the five checks become compulsory | Repo owner (Marjan) |
-| Live API security scan (OWASP ZAP) | After deployment |
-| Demo kit: bad-data demo script, run-sheet, backup recording | Before the presentation |
-| Urdu advice messages | Optional; needs a native speaker's review |
-
-### Key findings
-- **Data:** 4 years (Oct 2022 – Nov 2026) for 5 airports. Under 0.2% of values missing, and no gaps at all in the weather and smog data.
-- **Labels:** a night counts as dense fog when visibility falls to 200 m or less between 8pm and 9am. There are 7,520 labelled airport-nights; about 1 in 9 fog-season nights has dense fog.
-- **Models:** the selected model (logistic regression, calibrated) scores CSI 0.57 vs. 0.45 for "same as last night" tonight, and 0.54 vs. 0.35 tomorrow night. It catches 86% of fog nights. Details: [reports/model_report.md](reports/model_report.md).
-- **Business value:** over the test winter, following Rasta Clear's advice would have cut the cost of fog from PKR 6.4m to PKR 3.4m (46% less) vs. always sending trucks. Holding costs ~PKR 17,000 a night and getting stuck ~PKR 59,500. Details: [reports/model_evaluation.md](reports/model_evaluation.md).
-- **Weak spots:**
-  - Lahore has about 50% false alarms.
-  - Islamabad has too few fog nights to judge.
-  - Faisalabad misses many early-morning hours: 42% of its nights lack 2+ hours between 2am and 6am, when fog peaks. Module 2 leaves those "no fog" nights out of training (271 of the 282 dropped nights are Faisalabad's).
+**Project status: Completed and deployed.** The application was deployed on AWS EC2 and made available through HTTPS at [rastaclear.duckdns.org](https://rastaclear.duckdns.org/).
 
 ---
 
-## Get started (about 10 minutes)
+## At a glance
 
-**1. Use Python 3.12.** Python 3.13 or 3.15 won't install everything.
-```bash
-python3.12 -m venv venv          # no python3.12? install it with: brew install python@3.12
-source venv/bin/activate          # Windows: venv\Scripts\activate
-python -m pip install -r requirements-lock.txt     # exact versions, same as CI
+- **Use case:** Nightly fog-risk forecasting and logistics decision support for Punjab motorway sections.
+- **Data coverage:** Five airports — Lahore, Islamabad, Faisalabad, Multan and Sialkot — across October 2022 to November 2026.
+- **Historical data:** 175,539 hourly observations and 7,520 labelled airport-nights.
+- **Forecast horizons:** Tonight and tomorrow night.
+- **Model:** Calibrated logistic regression using 21 features.
+- **Deployment:** AWS EC2, FastAPI, Nginx and HTTPS.
+- **MLOps:** Prefect, DVC, MLflow, automated monitoring, retraining and gated model promotion.
+- **CI/CD:** GitHub Actions, GitHub OIDC, AWS Systems Manager (SSM), deployment health checks and rollback.
+
+## Problem and decision logic
+
+Dense winter fog can close motorways overnight. A truck caught in a closure incurs idle-time, fuel, penalty and cargo-spoilage costs. The project estimates the cost of a closure at approximately **PKR 60,000 per truck**, compared with approximately **PKR 17,000** to hold a truck for one night.
+
+RastaClear converts the forecast probability into an operational recommendation. The decision threshold used in the project is **29%**: when the estimated probability of dense fog exceeds this threshold, holding the truck is the lower-cost decision under the project's cost assumptions.
+
+The system prepares its advice by 3 PM. Features are restricted to information available by that decision time to avoid future-data leakage.
+
+## Data sources and preparation
+
+RastaClear uses three public data sources:
+
+| Source | Data used | Role |
+|---|---|---|
+| METAR airport reports | Visibility, temperature, dew point, humidity, wind and weather codes | Hourly observations and fog labels |
+| Open-Meteo | Forecast temperature, humidity, dew point, wind, cloud and visibility | Nightly weather forecast features |
+| CAMS via Open-Meteo | Forecast PM2.5 | Air-quality / smog feature |
+
+Five airports are mapped to the motorway sections they represent. A night is labelled as a dense-fog night when visibility falls to **200 metres or less between 8 PM and 9 AM**.
+
+The ingestion and preparation workflow includes:
+
+- Scheduled hourly collection of airport observations and daily collection of weather and PM2.5 forecasts.
+- Schema and data-quality validation using Pandera.
+- Checks for missing or stale data, invalid physical values, duplicate records and potentially stuck sensor readings.
+- Feature generation using only data available by 3 PM.
+- Dataset and pipeline versioning with DVC, with remote storage in Amazon S3.
+
+Critical validation failures stop a pipeline run rather than allowing invalid inputs to reach the model.
+
+## Machine-learning approach
+
+The system trains separate models for tonight and tomorrow night. The selected model is **logistic regression** using 21 features grouped around:
+
+- Recent visibility and fog history.
+- Conditions observed by 3 PM.
+- Forecast weather conditions for the night.
+- Forecast PM2.5 concentration.
+- Calendar seasonality and airport identity.
+
+The preprocessing pipeline uses median imputation with missing-value indicators, feature scaling, one-hot encoding for the airport and isotonic probability calibration. Calibration is important because the dispatch decision uses the predicted probability directly.
+
+The team compared baseline approaches, logistic regression and LightGBM. Model selection used cross-validation on the training winters; the held-out 2025–26 winter was evaluated separately.
+
+### Reported evaluation
+
+| Measure | Result |
+|---|---:|
+| Tonight's test CSI | 0.57 |
+| Same-as-last-night baseline CSI | 0.45 |
+| Fog-night hit rate | 86% |
+| Estimated fog-related cost in replay | PKR 6.4m → PKR 3.4m |
+| Estimated cost reduction | 46% |
+
+The cost comparison is a historical replay based on the project's assumptions and test-winter data; it is not a guarantee of future savings. See [`reports/model_report.md`](reports/model_report.md) and [`reports/model_evaluation.md`](reports/model_evaluation.md) for the detailed evaluation and assumptions.
+
+## End-to-end MLOps lifecycle
+
+Prefect orchestrates the recurring workflows, while DVC and MLflow support reproducibility and model lifecycle management.
+
+1. **Ingest:** Collect hourly METAR observations and daily weather / air-quality forecasts.
+2. **Validate:** Run Pandera schemas and project-specific data-quality checks.
+3. **Build features:** Generate the airport-night feature set using only information available by 3 PM.
+4. **Predict:** Produce calibrated fog probabilities and send-or-hold advice for tonight and tomorrow.
+5. **Score:** Compare the previous night's forecast with observed conditions.
+6. **Monitor:** Track predictive skill, model age and input drift.
+7. **Retrain when required:** Trigger retraining when predictive skill falls below the configured threshold or the model becomes too old during fog season.
+8. **Validate and promote:** Evaluate a challenger against the current champion on held-out recent nights. Promote it only when it passes the model acceptance checks; otherwise retain the champion.
+9. **Reload and retain rollback option:** The API reloads an approved champion without a service restart, while the previous model remains available for rollback.
+
+Input drift is monitored using the Population Stability Index (PSI). Drift raises a warning for review; it does not automatically trigger retraining because a shift in input distributions does not necessarily mean model skill has deteriorated. Predictive performance is monitored using Brier Skill Score against climatology.
+
+MLflow tracks experiments and model versions. The registry's `champion` alias identifies the approved model used by the API, while a newly trained candidate is evaluated as a `challenger`.
+
+See [`docs/feedback_loop.md`](docs/feedback_loop.md) and [`docs/monitoring.md`](docs/monitoring.md) for implementation details.
+
+## System architecture and deployment
+
+The production application runs on an **AWS EC2 t3.small instance in the Mumbai region**. Nginx is the public HTTPS entry point and routes requests to the dashboard, FastAPI backend and authenticated Grafana interface. Prefect schedules the data and model workflows. Prometheus collects service metrics for Grafana.
+
+### Main components
+
+| Component | Technology | Responsibility |
+|---|---|---|
+| Cloud compute | AWS EC2, Ubuntu 24.04 | Hosts the application and supporting services |
+| Object storage | Amazon S3 | DVC remote data/model artifacts and backups |
+| Reverse proxy and TLS | Nginx, Let's Encrypt | HTTPS entry point and request routing |
+| API | FastAPI | Serves forecasts and corridor recommendations |
+| Workflow orchestration | Prefect | Schedules ingestion, forecasting, scoring and retraining |
+| Experiment tracking / registry | MLflow | Tracks runs, artifacts, model versions and champion alias |
+| Data versioning | DVC | Versions datasets and pipeline outputs |
+| Monitoring | Prometheus, Grafana | Tracks application, data and model health |
+| Process supervision | systemd | Starts services on boot and restarts failed services |
+| Deployment | GitHub Actions, AWS OIDC, SSM | Performs secure automated deployment to EC2 |
+
+### Deployment and security
+
+The deployment workflow is triggered by changes to the designated deployment branch:
+
+1. GitHub Actions runs code quality checks, tests, security scans and the model acceptance gate.
+2. GitHub Actions obtains short-lived AWS credentials through OpenID Connect (OIDC), restricted to the trusted repository and deployment branch.
+3. AWS Systems Manager (SSM) runs the deployment script on the EC2 instance; the workflow does not require SSH-based deployment or long-lived AWS keys stored in GitHub.
+4. The script updates the application, restarts the affected services and checks application health.
+5. If the health check fails, the deployment script restores the previous code version and the workflow reports failure.
+
+The deployment is configured to preserve server-side data and retrained model artifacts. The instance uses an IAM role for AWS access. Public inbound access is restricted to HTTP/HTTPS, with internal service endpoints kept behind the server and Nginx access controls.
+
+The presentation recorded a deployment completing in approximately **22 seconds**. Deployment time can vary with the changes and environment.
+
+## CI, testing and security
+
+The GitHub Actions workflows run automated checks on code changes. The project includes linting, pytest, a model acceptance gate and security-focused checks, including:
+
+- Gitleaks for accidental secret exposure.
+- Bandit for Python security issues.
+- CodeQL code scanning.
+- `pip-audit` for known vulnerable Python dependencies.
+- Dependency review for proposed package changes.
+- `zizmor` and pinned GitHub Actions to help secure workflow configuration.
+
+The model gate checks whether a rebuilt candidate satisfies the project's acceptance criteria before it can proceed through the release workflow.
+
+## Repository structure
+
+```text
+.
+├── .github/workflows/   # CI, security and deployment workflows
+├── backend/             # FastAPI application
+├── dashboard/           # Dispatcher dashboard
+├── data/                # Data registry and pipeline data locations
+├── docs/                # Project and implementation documentation
+├── feasibility/        # Initial feasibility work and reference results
+├── ml/
+│   ├── ingestion/        # METAR, weather and air-quality ingestion
+│   ├── validation/       # Pandera schemas and data-quality checks
+│   ├── features/         # Labels and feature generation
+│   ├── models/           # Model training and preprocessing
+│   ├── evaluation/       # Model evaluation and cost analysis
+│   ├── advice/           # Motorway risk and send-or-hold recommendations
+│   └── feedback/         # Scoring, monitoring, retraining and promotion
+├── monitoring/           # Prometheus, Grafana and alert configuration
+├── pipelines/            # Pipeline commands and Prefect flows
+├── reports/              # Model reports and evaluation results
+├── tests/                # Automated tests
+├── dvc.yaml              # DVC pipeline definition
+├── dvc.lock              # Reproducible pipeline state
+├── params.yaml           # Pipeline and model parameters
+└── requirements*.txt     # Python dependencies
 ```
 
-**2. Get the data with DVC.** The data isn't stored on GitHub. It lives in our private S3 bucket. Ask the team lead for the team's AWS access key (a .csv file, shared privately), then:
-```bash
-dvc remote modify --local shared access_key_id <team Access key ID>
-dvc remote modify --local shared secret_access_key <team Secret access key>
-dvc pull
-dvc status            # expect: Data and pipelines are up to date.
-```
-Full guide: [docs/data_versioning.md](docs/data_versioning.md).
+## Running locally
 
-**3. Run the tests**
+The repository's development workflow uses Python 3.12 and the locked dependency file. Some datasets and artifacts are stored in a private S3-backed DVC remote and are not included in the public Git repository. Access requires authorization from the project maintainers.
+
 ```bash
+# Create and activate a virtual environment
+python3.12 -m venv .venv
+# macOS/Linux
+source .venv/bin/activate
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+
+# Install the locked dependencies
+python -m pip install -r requirements-lock.txt
+
+# Run the test suite
 python -m pytest -q
-```
-Expect `48 passed`.
 
-**4. Rebuild or update the data** (optional)
+# Start the API locally
+uvicorn backend.main:app --reload --port 8010
+```
+
+To retrieve DVC-managed data, configure an authorized AWS identity using your organization's approved credential process or AWS profile, then run:
+
 ```bash
-dvc repro                                  # re-runs validate → features → train → evaluate, only where something changed
-python -m pipelines.ingest incremental     # download the newest reports (then: dvc add data/raw && dvc repro)
-```
-`data-v1` gives `train 2590 rows (323 fog), test 599 rows (107 fog)` in `data/features/manifest.json`.
-
-**5. Start the API**
-```bash
-uvicorn backend.main:app --reload --port 8010         # open http://127.0.0.1:8010
+dvc pull
+dvc status
 ```
 
-**6. See the models in MLflow**
-```bash
-mlflow ui --backend-store-uri sqlite:///mlflow.db     # open http://127.0.0.1:5000
-```
+Do not commit AWS credentials, access keys, `.env` files, private DVC configuration or other secrets. The deployed EC2 instance uses its IAM role; GitHub deployment uses OIDC. Refer to [`docs/data_versioning.md`](docs/data_versioning.md) for the project's DVC workflow.
 
-**7. Run the schedules and monitoring** (optional)
-```bash
-prefect server start                                       # Prefect UI on http://127.0.0.1:4200
-python -m pipelines.flows serve                            # in a second terminal: the four daily jobs
-docker compose -f monitoring/docker-compose.yml up -d      # Grafana on http://127.0.0.1:3000 (needs Docker Desktop)
-```
-Guides: [docs/feedback_loop.md](docs/feedback_loop.md) and [docs/monitoring.md](docs/monitoring.md).
+Optional local services and workflows are documented in [`docs/feedback_loop.md`](docs/feedback_loop.md) and [`docs/monitoring.md`](docs/monitoring.md). The dashboard and supporting services may require additional configuration beyond starting the API.
 
----
+## Live application
 
-## What's in this repo
+- **Application:** [https://rastaclear.duckdns.org/](https://rastaclear.duckdns.org/)
+- **FastAPI documentation:** `/api/docs`
+- **Grafana:** `/grafana` (authenticated)
 
-| Folder | What it is |
-|---|---|
-| `docs/` | The implementation plan, the Module 1–5 guides, data versioning, the feedback loop, CI/security and monitoring |
-| `ml/ingestion/` | Downloads airport reports, weather forecasts and CAMS smog data |
-| `ml/validation/` | Data-quality checks (Pandera) and the validation report |
-| `ml/features/` | Fog labels and the feature builder shared by training and live forecasts |
-| `ml/models/`, `ml/evaluation/` | The five fog experiments, calibration, scores and the PKR cost model |
-| `ml/advice/` | Motorway risk, PKR advice, messages and reasons (Module 4) |
-| `ml/feedback/` | The MLOps feedback loop: scoring, monitoring, retraining, promotion, rollback |
-| `backend/` | The Rasta Clear API (FastAPI, Module 5) |
-| `monitoring/` | Prometheus, alert rules and the Grafana dashboard |
-| `pipelines/` | Commands you run: `ingest`, `validate`, `import_snapshot`, `build_features`, `train`, `evaluate`, `feedback`, `flows` (scheduling) |
-| `data/registry/` | The airports (`stations.csv`) and motorway sections (`corridors.yaml`) |
-| `dvc.yaml`, `params.yaml` | The DVC pipeline (validate → features → train → evaluate) and its settings, incl. PKR costs and retraining rules |
-| `tests/` | 48 automated tests; they also run on GitHub on every pull request |
-| `.github/workflows/` | CI (`ci.yml`) and CodeQL code scanning (`codeql.yml`) |
-| `feasibility/` | The prototype script and its results (reference only) |
-| `reports/` | Model results (`model_report.md`) and the evaluation with PKR costs and acceptance criteria (`model_evaluation.md`) |
+The live service depends on the availability of the project infrastructure and upstream public data providers.
 
-**The dashboard (Module 6) reads** the API: `/forecast/corridors` for the advice board, `/scorecard` for savings and `/monitoring` for live model health. See [docs/module4_5_api.md](docs/module4_5_api.md).
+## Team and contributions
 
----
+RastaClear was developed by a team of five. The work covered data engineering, machine-learning development and evaluation, MLOps, backend/API development, dashboard development and cloud deployment.
 
-## Team roles
+**Hammas Amir Khan — Deployment and dashboard contribution**
 
-| Role | Owns |
-|---|---|
-| 1. Data | Module 1 and DVC (built). Next: Sargodha station, bad-data demo |
-| 2. ML | Modules 2–3 and evaluation (built) |
-| 3. MLOps | MLflow, CI, promotion gate, feedback loop, rollback, monitoring (built). Next: shared MLflow server, continuous deployment |
-| 4. Backend | Modules 4–5 (built). Next: confirm alternative roads, help with the dashboard |
-| 5. Deployment (Hammas) | Docker, AWS deployment; the dashboard (Module 6) with a teammate |
+- Contributed to Docker and AWS deployment work.
+- Worked on deployment of the application to AWS EC2 and integration with AWS S3-backed storage.
+- Contributed to the deployment workflow using GitHub Actions, OIDC and AWS Systems Manager.
+- Collaborated on the dispatcher dashboard.
 
-Day-by-day tasks are in section 6 of the [plan](docs/implementation_plan.md).
-
----
-
-## Ground rules
-- **Work on a branch and open a pull request.** It merges only when all five checks are green: lint, tests, security, CodeQL and the model gate. See [docs/ci_security.md](docs/ci_security.md).
-- **Never commit data, API keys or `venv/`.** `.gitignore` already blocks the usual ones. Data is versioned with DVC: always `dvc push` before `git push`. AWS keys go only in `.dvc/config.local`.
-- **Run commands from the repo root** with `python -m …`, so the right Python is used.
-- **Agree data formats before changing them.** Module 1's output columns are the contract other modules read.
+Other team members contributed across data ingestion and validation, model development and evaluation, MLOps workflows, and backend development. See the project history and team planning documentation for the broader division of work.
 
 ## Data sources
-- Iowa Environmental Mesonet (airport METAR reports)
-- Open-Meteo (weather forecasts)
-- CAMS via Open-Meteo (PM2.5)
-- <!-- deploy test 2026-12-11 -->
 
-All are free and need no key. Credit them in reports and on the dashboard.
+- [Iowa Environmental Mesonet (IEM)](https://mesonet.agron.iastate.edu/) — airport METAR reports.
+- [Open-Meteo](https://open-meteo.com/) — weather forecasts and CAMS air-quality data access.
+- [Copernicus Atmosphere Monitoring Service (CAMS)](https://atmosphere.copernicus.eu/) — atmospheric composition and air-quality forecasts.
+
+Please retain attribution to the upstream data providers when reusing project outputs.
+
+## Limitations and future improvements
+
+RastaClear was developed as a project deployment and pilot decision-support system. Its historical evaluation does not guarantee operational savings or forecast performance in future seasons. Airport coverage and observation completeness vary, and the team identified airport-specific false alarms and limited fog examples as areas for further evaluation. High availability and real alert delivery were also identified as possible future improvements.
+
+---
+
+**Repository:** [github.com/HammasAmir/Rasta-Clear](https://github.com/HammasAmir/Rasta-Clear)
